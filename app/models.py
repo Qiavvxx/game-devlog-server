@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 
-from app.database import get_connection
+from app.database import get_connection, username_key
 
 
 def _now() -> str:
@@ -24,8 +24,8 @@ def get_user_by_username(username: str):
     with get_connection() as connection:
         row = connection.execute(
             "SELECT id, username, password_hash, created_at "
-            "FROM users WHERE username = ? COLLATE NOCASE",
-            (username,),
+            "FROM users WHERE username_key(username) = ?",
+            (username_key(username),),
         ).fetchone()
     return _as_dict(row)
 

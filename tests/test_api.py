@@ -1,3 +1,5 @@
+import sqlite3
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -50,6 +52,24 @@ def test_register_login_and_reject_duplicate_username(client: TestClient):
         json={"username": "SAMIR", "password": "another-password"},
     )
     assert response.status_code == 409
+
+    account = {"username": "Иван", "password": "safe-password-123"}
+    created = client.post("/auth/register", json=account)
+    assert created.status_code == 201
+    assert created.json()["username"] == "Иван"
+    duplicate = client.post(
+        "/auth/register", json={"username": "иван", "password": "another-password"}
+    )
+    assert duplicate.status_code == 409
+    login = client.post("/auth/token", data={**account, "username": "ИВАН"})
+    assert login.status_code == 200
+    assert login.json()["access_token"]
+
+    # Уникальность должна работать и при вставке без предварительного поиска.
+    from app.models import create_user
+
+    with pytest.raises(sqlite3.IntegrityError):
+        create_user("ИвАн", "hash")
 
 
 def test_project_and_entry_crud(client: TestClient):
@@ -357,12 +377,15 @@ def test_reject_invalid_project_status_and_negative_work_time(client: TestClient
 
 
 def test_database_migration_preserves_existing_data(tmp_path, monkeypatch):
-    import sqlite3
-
-    from app.database import init_database
+    from app.database import get_connection, init_database
+    from app.models import get_user_by_username
 
     database_path = tmp_path / "old-version.sqlite3"
     monkeypatch.setenv("DATABASE_PATH", str(database_path))
+    monkeypatch.setenv("SECRET_KEY", "test-secret-key-for-local-api-tests-only-123456")
+    from app.main import app
+    from app.security import create_access_token
+
     with sqlite3.connect(database_path) as connection:
         connection.executescript(
             """
@@ -391,7 +414,7 @@ def test_database_migration_preserves_existing_data(tmp_path, monkeypatch):
                 updated_at TEXT NOT NULL
             );
             INSERT INTO users (username, password_hash, created_at)
-                VALUES ('old_user', 'hash', '2026-11-22T00:00:00+00:00');
+                VALUES ('Старый_автор', 'hash', '2026-11-22T00:00:00+00:00');
             INSERT INTO projects (user_id, title, description, created_at, updated_at)
                 VALUES (1, 'Старый проект', '', '2026-11-22T00:00:00+00:00', '2026-11-22T00:00:00+00:00');
             INSERT INTO entries (project_id, entry_date, completed, created_at, updated_at)
@@ -400,7 +423,7 @@ def test_database_migration_preserves_existing_data(tmp_path, monkeypatch):
         )
 
     init_database()
-    with sqlite3.connect(database_path) as connection:
+    with get_connection() as connection:
         project = connection.execute(
             "SELECT title, genre, engine, status FROM projects WHERE id = 1"
         ).fetchone()
@@ -408,8 +431,24 @@ def test_database_migration_preserves_existing_data(tmp_path, monkeypatch):
             "SELECT completed, category, minutes_spent FROM entries WHERE id = 1"
         ).fetchone()
 
-    assert project == ("Старый проект", "", "", "in_development")
-    assert entry == ("Старая запись", "other", 0)
+    assert tuple(project) == ("Старый проект", "", "", "in_development")
+    assert tuple(entry) == ("Старая запись", "other", 0)
+    assert get_user_by_username("СТАРЫЙ_АВТОР")["id"] == 1
+
+    # Повторный запуск с уже обновлённой базой.
+    with TestClient(app) as client:
+        headers = {"Authorization": f"Bearer {create_access_token(1)}"}
+        assert client.get("/entries/1", headers=headers).json()["completed"] == "Старая запись"
+        task = client.post("/projects/1/tasks", headers=headers, json={"title": "Проверка"})
+        assert task.status_code == 201
+        assert client.delete("/projects/1", headers=headers).status_code == 204
+
+    with get_connection() as connection:
+        for table in ("entries", "tasks"):
+            fk = connection.execute(f"PRAGMA foreign_key_list({table})").fetchone()
+            assert fk["on_delete"] == "CASCADE"
+            assert connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0
+        assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
 
 
 def test_openapi_docs_are_available(client: TestClient):
@@ -418,7 +457,17 @@ def test_openapi_docs_are_available(client: TestClient):
 
     assert docs_response.status_code == 200
     assert schema_response.status_code == 200
-    assert "/projects" in schema_response.json()["paths"]
-    assert "/projects/{project_id}/entries" in schema_response.json()["paths"]
-    assert "/projects/{project_id}/tasks" in schema_response.json()["paths"]
-    assert "/projects/{project_id}/summary" in schema_response.json()["paths"]
+    expected = {
+        "/auth/register": {"post"},
+        "/auth/token": {"post"},
+        "/projects": {"get", "post"},
+        "/projects/{project_id}": {"get", "put", "delete"},
+        "/projects/{project_id}/summary": {"get"},
+        "/projects/{project_id}/tasks": {"get", "post"},
+        "/tasks/{task_id}": {"get", "put", "delete"},
+        "/projects/{project_id}/entries": {"get", "post"},
+        "/entries/{entry_id}": {"get", "put", "delete"},
+    }
+    http_methods = {"get", "put", "post", "delete", "options", "head", "patch", "trace"}
+    paths = schema_response.json()["paths"]
+    assert {path: http_methods.intersection(item) for path, item in paths.items()} == expected
